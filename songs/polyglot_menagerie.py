@@ -17,7 +17,8 @@ import soundfile as sf
 
 from synth_music import dsp
 from synth_music import instruments as ins
-from synth_music.dsp import SR, Mixer, fairlight
+from synth_music.dsp import SR, Mixer
+from synth_music.voices import laugh, sampled_voice, speech_snippet, whoop
 
 OUT = Path(__file__).resolve().parent.parent / "out"
 NAME = "polyglot_menagerie"
@@ -83,13 +84,6 @@ def drum(name: str, variant: int, *args):
     return {"kick": ins.kick, "snare": ins.snare, "clap": ins.clap,
             "hat": lambda: ins.hat(False), "ohat": lambda: ins.hat(True),
             "tom": ins.tom, "clank": ins.clank}[name](*args)
-
-
-@lru_cache(maxsize=None)
-def sampled_voice(syls: str, midis: tuple, dur: float, shift=1.0, rate=14_000, **kw):
-    """A formant voice run through the 'Fairlight' (8-bit, low rate)."""
-    v = ins.voice(syls, list(midis), dur, formant_shift=shift, **kw)
-    return fairlight(v, rate, 8)
 
 
 def var() -> int:
@@ -257,25 +251,6 @@ def place_chant(mix: Mixer, bar: int):
             mix.add(v, at(bar, 11), 0.25, -0.4 + 0.8 * k, hall=0.3)
 
 
-SYL_POOL = ["ka", "ni", "wa", "so", "mi", "ta", "lo", "ve", "shi", "ma", "ru", "do",
-            "ya", "be", "ko", "na", "zu", "pe", "ho", "li", "ga", "te", "yo", "ai", "ei"]
-
-
-def speech_snippet() -> np.ndarray:
-    """A few words of gibberish 'found radio' speech with natural intonation."""
-    r = dsp.rng()
-    k = int(r.integers(5, 11))
-    syls = "-".join(r.choice(SYL_POOL, k))
-    female = r.random() < 0.5
-    base = 60 if female else 49
-    contour = base + 4 * np.sin(np.linspace(0, 2.5, k)) - np.linspace(0, 4, k) + r.normal(0, 1, k)
-    durs = r.uniform(0.09, 0.17, k)
-    v = ins.voice(syls, contour, durs, vibrato=0.0, glide=0.06,
-                  formant_shift=1.15 if female else 0.95, breath=0.12)
-    v = dsp.butter(fairlight(v, 10_000, 8), [300, 3400], "band", 2)
-    return v / (np.max(np.abs(v)) + 1e-9)
-
-
 def place_speech(mix: Mixer, start: int, end: int, count: int):
     r = dsp.rng()
     for _ in range(count):
@@ -283,20 +258,12 @@ def place_speech(mix: Mixer, start: int, end: int, count: int):
         mix.add(speech_snippet(), t, 0.45, r.uniform(-0.8, 0.8), hall=0.3, delay=0.3)
 
 
-def laugh() -> np.ndarray:
-    k = 6
-    return fairlight(ins.voice("-".join(["ha"] * k), np.linspace(70, 63, k), 0.1,
-                               vibrato=0.0, breath=0.2), 12_000, 8)
-
-
 def place_animals(mix: Mixer, start: int, end: int, count: int):
     r = dsp.rng()
     for _ in range(count):
         mix.add(ins.chirp(int(r.integers(88, 102)), int(r.integers(2, 6))),
                 at(r.uniform(start, end)), 0.12, r.uniform(-0.9, 0.9), hall=0.5, delay=0.2)
-    whoop = fairlight(ins.voice("u-a-u", [60, 74, 67], [0.15, 0.25, 0.2],
-                                glide=0.12, vibrato=0.3), 12_000, 8)
-    mix.add(whoop, at(r.uniform(start, end)), 0.25, r.uniform(-0.6, 0.6), hall=0.5, delay=0.3)
+    mix.add(whoop(), at(r.uniform(start, end)), 0.25, r.uniform(-0.6, 0.6), hall=0.5, delay=0.3)
 
 
 # -------------------------------------------------------------------- song
@@ -357,24 +324,13 @@ def build() -> np.ndarray:
     return mix.render(delay_time=3 * S16, hall_rt60=3.2)
 
 
-def master(x: np.ndarray) -> np.ndarray:
-    x = dsp.butter(x, 25, "high", 2)
-    x = x / np.percentile(np.abs(x), 99.95)
-    x = dsp.soft_clip(x * 0.9, 1.3)
-    fade = np.ones(len(x))
-    k = int(3.0 * SR)
-    fade[-k:] = np.linspace(1, 0, k) ** 2
-    x = x * fade[:, None]
-    return (0.95 * x / np.max(np.abs(x))).astype(np.float32)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--play", action="store_true")
     args = parser.parse_args()
 
     t0 = time.time()
-    audio = master(build())
+    audio = dsp.master(build())
     OUT.mkdir(exist_ok=True)
     wav = OUT / f"{NAME}.wav"
     sf.write(wav, audio, SR, subtype="PCM_24")

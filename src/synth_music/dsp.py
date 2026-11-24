@@ -255,6 +255,18 @@ def soft_clip(x: np.ndarray, drive=1.0) -> np.ndarray:
     return np.tanh(x * drive) / np.tanh(drive)
 
 
+def master(x: np.ndarray, fade_out=3.0) -> np.ndarray:
+    """Rumble filter, loudness push into a soft clipper, fade-out, -0.4 dB peak."""
+    x = butter(x, 25, "high", 2)
+    x = x / np.percentile(np.abs(x), 99.95)
+    x = soft_clip(x * 0.9, 1.3)
+    fade = np.ones(len(x))
+    k = int(fade_out * SR)
+    fade[-k:] = np.linspace(1, 0, k) ** 2
+    x = x * fade[:, None]
+    return (0.95 * x / np.max(np.abs(x))).astype(np.float32)
+
+
 # ---------------------------------------------------------------------- mixer
 
 class Mixer:

@@ -1,6 +1,8 @@
 """Instrument voices. Each function renders one note/hit as a mono array."""
 
 import numpy as np
+from numba import njit
+from scipy import signal
 
 from .dsp import (
     SR, adsr, butter, chorus, decay, fade_edges, midi_hz, noise, pulse, rng,
@@ -275,3 +277,128 @@ def stutter(x: np.ndarray, slice_dur: float, repeats: int, gap: float) -> np.nda
         out[r * step: r * step + len(head)] += head
     out[repeats * step:] += x
     return out
+
+
+# ------------------------------------------------------------ fusion guitar
+
+@njit(cache=True)
+def _karplus(n, delay, feedback, excite):
+    """Plucked string: fractional delay line with a two-tap averaging loop filter."""
+    y = np.zeros(n)
+    for i in range(n):
+        v = excite[i] if i < len(excite) else 0.0
+        p = i - delay
+        if p >= 1.0:
+            j = int(p)
+            f = p - j
+            a = y[j] + (y[j + 1] - y[j]) * f if j + 1 < i else y[j]
+            b = y[j - 1] + (y[j] - y[j - 1]) * f
+            v += feedback * 0.5 * (a + b)
+        y[i] = v
+    return y
+
+
+def string(midi: float, dur: float, sustain=4.0, bright=0.5) -> np.ndarray:
+    f = float(midi_hz(midi))
+    period = SR / f
+    exc = butter(noise(int(period) + 1), 800 + 6000 * bright, "low", 1)
+    feedback = 10 ** (-3 / (sustain * f))  # -60 dB after `sustain` seconds
+    return _karplus(int(dur * SR), period - 0.5, feedback, exc)
+
+
+def swell_chord(midis: list[int], dur: float, attack=0.5, release=1.2) -> np.ndarray:
+    """Clean chord faded in with a volume pedal so no pick attack is heard;
+    stereo via chorus."""
+    total = dur + release
+    n = int(total * SR)
+    x = np.zeros(n)
+    for k, m in enumerate(midis):
+        s = string(m, total, sustain=10.0, bright=0.35)
+        off = int(k * 0.012 * SR)  # slight strum
+        x[off:] += s[: n - off]
+    t = np.arange(n) / SR
+    rise = np.clip(t / attack, 0, 1)
+    env = (3 * rise**2 - 2 * rise**3) * np.clip((total - t) / release, 0, 1) ** 2
+    x = butter(x * env, 3800, "low", 2)
+    return chorus(x / (np.max(np.abs(x)) + 1e-9), depth_ms=3.0, rate=0.6, mix=0.5)
+
+
+def guitar_line(notes, drive=10.0, tone=4200.0) -> np.ndarray:
+    """Overdriven legato lead. `notes` are (start, dur, midi, flags) with start
+    relative to the returned buffer; flags may include 'slide' and 'dip'.
+    Notes that follow within 30 ms are hammered/pulled (fast pitch glide, no
+    re-attack); vibrato appears on longer notes."""
+    end = max(s + d for s, d, _, _ in notes) + 0.5
+    n = int(end * SR)
+    pitch = np.full(n, np.nan)
+    gate = np.zeros(n)
+    accent = np.zeros(n)
+    prev_m, prev_end = None, -1.0
+    for s, d, m, fl in notes:
+        i0, i1 = int(s * SR), min(int((s + d) * SR), n)
+        seg = np.full(i1 - i0, float(m))
+        tt = np.arange(i1 - i0) / SR
+        legato = prev_m is not None and s - prev_end < 0.03
+        if legato:
+            g = min(int((0.07 if "slide" in fl else 0.009) * SR), len(seg))
+            seg[:g] = prev_m + (m - prev_m) * (0.5 - 0.5 * np.cos(np.pi * np.arange(g) / g))
+        else:
+            accent[i0:i1] = np.exp(-tt * 30) * 0.4
+        if d > 0.22:
+            seg += 0.32 * np.clip((tt - 0.15) / 0.3, 0, 1) * np.sin(2 * np.pi * 5.6 * tt)
+        if "dip" in fl and d > 0.4:
+            w = min(0.35, d / 2)
+            ph = np.clip((tt - (d - w)) / w, 0, 1)
+            seg -= 1.2 * np.sin(np.pi * ph)
+        pitch[i0:i1] = seg
+        gate[i0:i1] = 1.0
+        prev_m, prev_end = m, s + d
+    # hold the last pitch through rests so the oscillator never jumps
+    idx = np.where(np.isnan(pitch), 0, np.arange(n))
+    np.maximum.accumulate(idx, out=idx)
+    pitch = pitch[idx]
+    pitch[np.isnan(pitch)] = notes[0][2]
+    f = midi_hz(pitch)
+
+    amp = _smooth(gate, 6)
+    src = 0.6 * saw(f) + 0.4 * pulse(f * 1.003, 0.42)
+    src = svf(src, 2400, 0.8, "lp") * amp * (1 + accent)
+    up = signal.resample_poly(src, 4, 1)  # oversample the distortion
+    x = signal.resample_poly(np.tanh(drive * up), 1, 4)[:n]
+    x = butter(x, 110, "high", 2)
+    x = x + 0.6 * svf(x, 1700, 1.2, "bp")  # mid hump
+    x = butter(x, tone, "low", 4)
+    x *= _smooth(gate, 25)  # amp/noise gate with a short release
+    return x / (np.max(np.abs(x)) + 1e-9)
+
+
+def fretless(midi: float, dur: float, prev_midi: float | None = None, glide=0.05) -> np.ndarray:
+    env = adsr(dur, 0.012, 0.4, 0.75, 0.08)
+    n = len(env)
+    t = np.arange(n) / SR
+    start = prev_midi if prev_midi is not None else midi
+    p = midi + (start - midi) * np.exp(-t / glide * 3)
+    p += 0.12 * np.clip((t - 0.3) / 0.3, 0, 1) * np.sin(2 * np.pi * 5 * t)
+    f = midi_hz(p)
+    body = 0.8 * sine(f) + 0.35 * svf(saw(f), 600 + 700 * np.exp(-t * 6), 1.0, "lp")
+    mwah = 0.35 * svf(saw(f), 450 + 1400 * np.exp(-t * 5), 4.0, "bp")
+    return np.tanh(1.3 * (body + mwah)) * env
+
+
+def ride(bell=False) -> np.ndarray:
+    t = times(1.6)
+    n = len(t)
+    partials = (1530, 2210, 2870, 3640) if bell else (3150, 3730, 4420, 5160, 6030, 7310)
+    metal = sum(sine(np.full(n, p * rng().uniform(0.99, 1.01))) * np.exp(-t * (2.5 + k))
+                for k, p in enumerate(partials)) / len(partials)
+    ping = butter(noise(n), 4000, "high") * np.exp(-t * 45)
+    wash = butter(noise(n), 6000, "high") * np.exp(-t * 2.4) * 0.35
+    return (metal * (1.2 if bell else 0.7) + ping * 0.5 + wash) * decay(1.6, 0.0)
+
+
+def crash() -> np.ndarray:
+    t = times(3.0)
+    n = len(t)
+    metal = sum(pulse(np.full(n, f), 0.5) for f in (387, 533, 719, 911, 1237)) / 5
+    x = butter(0.4 * metal + noise(n), 3000, "high", 2)
+    return x * np.exp(-t * 1.4) * np.minimum(t / 0.002, 1)
