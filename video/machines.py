@@ -53,36 +53,89 @@ def smoothstep(x):
     return x * x * (3 - 2 * x)
 
 
+def hit_frames(times):
+    """Hit times snapped to the frame that shows them (several hits in one
+    frame count once)."""
+    return sorted({int(math.floor(te * FPS)) for te in times})
+
+
 def strike_curve(clk: Clock, times, lift=1.0, rest=0.25, windup=0.45, settle=0.5):
-    """Hammer height over time: 0 = touching the target at each hit. Between
-    hits it bounces up, hovers, then drops onto the next hit; the lift
-    shrinks when hits come fast."""
-    t = clk.t
+    """Hammer height over time: 0 = touching the target at each hit. The
+    motion is continuous, with no jumps: after a hit the head rebounds and
+    eases up to its rest height, hovers, then winds up and drops onto the
+    next hit. Hits too close for that make one smooth arc from hit to hit,
+    lower the faster they come."""
     y = np.full(clk.n, rest * lift)
-    times = sorted(times)
-    prev = -1e9
-    for k, te in enumerate(times):
-        gap = te - prev
-        h = lift * min(1.0, gap / 0.5) if prev > -1e8 else lift
-        w = min(windup, 0.8 * gap)
-        # rise from rest (or from the last hit) to the top, then drop
-        a = te - w
-        s = clk.frames(a, te)
-        u = (t[s] - a) / w
-        top = te - 0.25 * w
-        start_level = rest * lift if gap > windup + settle else 0.0
-        if gap > windup + settle and prev > -1e8:
-            ss = clk.frames(prev, prev + settle)
-            y[ss] = rest * lift * smoothstep((t[ss] - prev) / settle * 1.6)
-        up = u < 0.75
-        y[s] = np.where(up, start_level + (h - start_level) * smoothstep(u / 0.75),
-                        h * (1 - ((u - 0.75) / 0.25) ** 2))
-        y[clk.frames(te, te + 1.0 / FPS)] = 0.0
-        prev = te
-    if times:
-        ss = clk.frames(times[-1], times[-1] + settle)
-        y[ss] = rest * lift * smoothstep((t[ss] - times[-1]) / settle)
+    hits = hit_frames(times)
+    if not hits:
+        return y
+
+    def windup_to(b):
+        w = min(int(round(windup * FPS)), b)
+        u = np.arange(w + 1) / max(w, 1)
+        y[b - w:b + 1] = np.where(u < 0.75, rest * lift + (lift - rest * lift) * smoothstep(u / 0.75),
+                                  lift * (1 - ((u - 0.75) / 0.25) ** 2))
+
+    def settle_from(a, b=None):
+        n = int(round(settle * FPS))
+        b = min(a + n, clk.n - 1) if b is None else b
+        x = np.arange(b - a + 1) / n
+        y[a:b + 1] = rest * lift * (1 - (1 - x) ** 2)
+
+    windup_to(hits[0])
+    for a, b in zip(hits, hits[1:]):
+        g = (b - a) / FPS
+        if g > windup + settle:
+            settle_from(a)
+            windup_to(b)
+        else:
+            u = np.arange(b - a + 1) / (b - a)
+            y[a:b + 1] = lift * min(1.0, g / 0.5) * 4 * u * (1 - u)
+    settle_from(hits[-1])
     return y
+
+
+def hermite(clk: Clock, keys):
+    """Evaluate a C1 path through (time, value, velocity) keys; holds the
+    first and last values outside them."""
+    keys = sorted(keys)
+    kt = np.array([k[0] for k in keys])
+    kp = np.array([k[1] for k in keys])
+    kv = np.array([k[2] for k in keys])
+    t = clk.t
+    i = np.clip(np.searchsorted(kt, t, side="right") - 1, 0, len(kt) - 2)
+    h = np.maximum(kt[i + 1] - kt[i], 1e-6)
+    u = np.clip((t - kt[i]) / h, 0, 1)
+    h00, h10 = 2 * u**3 - 3 * u**2 + 1, u**3 - 2 * u**2 + u
+    h01, h11 = -2 * u**3 + 3 * u**2, u**3 - u**2
+    return h00 * kp[i] + h10 * h * kv[i] + h01 * kp[i + 1] + h11 * h * kv[i + 1]
+
+
+def pick_curve(clk: Clock, times, reach=0.18, full_gap=0.3):
+    """Alternate picking: the pick sweeps through the string at each picked
+    note (0 = on the string), coming to rest on the far side (+1 above /
+    -1 below) and starting back in time for the next note, which it plays
+    in the other direction. Fast notes make shorter strokes. Position and
+    velocity are continuous, so acceleration stays finite."""
+    hits = [f / FPS for f in hit_frames(times)]
+    if not hits:
+        return np.ones(clk.n)
+    side = 1.0                                   # starts above: a downstroke
+    gaps = np.diff(hits)
+    keys = [(hits[0] - reach, side, 0.0)]
+    for k, te in enumerate(hits):
+        before = gaps[k - 1] if k else 2 * reach
+        after = gaps[k] if k < len(gaps) else 2 * reach
+        hb, ha = min(before / 2, reach), min(after / 2, reach)
+        ab, aa = min(1.0, before / full_gap), min(1.0, after / full_gap)
+        # crossing speed of a half-sine stroke, averaged over both sides
+        v = -side * min(np.pi / 4 * (ab / hb + aa / ha), 2.5 * min(ab / hb, aa / ha))
+        keys.append((te, 0.0, v))
+        side = -side
+        keys.append((te + ha, side * aa, 0.0))  # rest on the far side
+        if k < len(gaps) and gaps[k] > 2 * reach:
+            keys.append((hits[k + 1] - ha, side * aa, 0.0))
+    return hermite(clk, keys)
 
 
 def ring_curve(clk: Clock, hits, decay=0.3, attack=0.01):
@@ -351,6 +404,7 @@ def by_kind(events, *kinds, **match):
 
 
 CONTACTS = []  # (striker head, contact empty, hit times), checked after building
+TRACKS = {}    # machine -> (frames, 3) point where its sound is coming from (local coords)
 
 
 def striker(contact, pivot, head_r, rod_mat, head_mat, rod_r=0.015, parent=None, head_scale=None):
@@ -483,15 +537,33 @@ def lead_guitar(clk, events, origin=(0.0, 0.0)):
     pitch = pitch[idx]
     pitch[np.isnan(pitch)] = notes[0]["midi"]
     animate(carriage, "location", ox + xpos(pitch), index=0)
+    TRACKS["lead_guitar"] = np.stack([ox + xpos(pitch), np.full(clk.n, oy),
+                                      np.full(clk.n, z + 0.1)], 1)
     env = hold_curve(clk, env_notes, attack=0.01, release=0.12, sustain=0.6, decay=0.5)
     animate_glow(string, env * 1.2)
     animate_glow(glow_ball, 0.15 + env)
     animate(string, "scale", 1 + 2.5 * shimmer(clk, env), index=0)
     animate(string, "scale", 1 + 2.5 * shimmer(clk, env, 13), index=1)
 
-    # pick arm over the string near the bridge
-    strike(clk, (ox + 2.45, oy, z + 0.1 + 0.012), (ox + 2.45, oy + 0.55, z + 0.5), 0.035,
-           MATS["chrome"], MATS["red"], picks, angle=0.5, rest=0.4, windup=0.25, settle=0.3)
+    # pick on a pendulum above the string near the bridge: it sweeps across
+    # the string (parallel to the neck, like a picking hand), down and up
+    # strokes in turn, and passes through the string at each picked note
+    sz, arm = z + 0.1, 0.62
+    px = ox + 2.45
+    for dy in (-0.3, 0.3):
+        rod_between((px - 0.05, oy + dy, z - 0.02), (px - 0.05, oy + dy, sz + arm + 0.05), 0.018,
+                    MATS["chrome"])
+    rod_between((px - 0.05, oy - 0.3, sz + arm + 0.05), (px - 0.05, oy + 0.3, sz + arm + 0.05),
+                0.018, MATS["chrome"])
+    mount = empty((px, oy, sz + arm))
+    cyl((0, 0, 0), 0.035, 0.1, MATS["steel"], mount, rot=(0, math.pi / 2, 0), verts=20)
+    sw = empty((0, 0, 0), mount)
+    cyl((0, 0, -arm / 2), 0.012, arm, MATS["chrome"], sw, verts=16)
+    head = sphere((0, 0, -arm), 0.05, MATS["red"], sw, scale=(1.0, 0.22, 1.25))
+    tip = empty((px, oy, sz))
+    tip.name = "contact"
+    animate(sw, "rotation_euler", 0.3 * pick_curve(clk, picks), index=0)
+    CONTACTS.append((head, tip, picks, 0.0))
 
 
 # ---------------------------------------------------------------- fretless
@@ -818,6 +890,7 @@ def horns(clk, events, origin=(-9.2, 3.8)):
     cube((ox, oy + 0.3, 0.45), (3.6, 1.4, 0.7), MATS["wood"])
     cube((ox, oy + 0.75, 1.1), (3.6, 0.7, 0.7), MATS["wood"])
     edges = [0, 58, 62, 66, 70, 74, 78, 82, 200]
+    bells, envs = [], []
     for k in range(8):
         row, col = divmod(k, 4)        # back row: the four low horns
         row = 1 - row
@@ -840,6 +913,17 @@ def horns(clk, events, origin=(-9.2, 3.8)):
         animate_glow(inner, env)
         animate(p, "scale", 1 + 0.15 * env, index=0)
         animate(p, "scale", 1 + 0.15 * env, index=1)
+        bells.append((x, y, z))
+        envs.append(env)
+    # the camera looks at the bells that are singing (and stays on the last)
+    w = np.array(envs)
+    total = w.sum(0)
+    track = (w.T @ np.array(bells)) / np.maximum(total, 1e-9)[:, None]
+    idx = np.where(total > 0.05, np.arange(clk.n), 0)
+    np.maximum.accumulate(idx, out=idx)
+    track = track[idx]
+    track[total[idx] <= 0.05] = (ox, oy + 0.3, 1.8)
+    TRACKS["horns"] = track
 
 
 def radio(clk, events, origin=(-10.5, 9.0)):
@@ -1005,9 +1089,103 @@ def stage(m):
 
 # ================================================================== camera
 
-def camera(clk, bars):
-    """Slow, continuous Animusic-style camera moves: each shot is a camera
-    position and a look-at point; the camera eases between them."""
+def smooth(x, tau):
+    """Zero-lag smoothing (two one-pole passes each way): steps in `x`
+    become S-curves about `tau` seconds wide with continuous velocity and
+    acceleration, centred on the step, so moves start a little early."""
+    y = np.array(x, float)
+    a = 1 - math.exp(-1 / (tau * FPS))
+    for rev in (False, False, True, True):
+        y = y[::-1] if rev else y
+        for i in range(1, len(y)):
+            y[i] = y[i - 1] + a * (y[i] - y[i - 1])
+        y = y[::-1] if rev else y
+    return y
+
+
+LEADS = [  # event kinds -> machine, priority when several play at once
+    (("guitar",), "lead_guitar", 3),
+    (("voice", "choir"), "horns", 2),
+    (("speech", "laugh"), "radio", 1),
+]
+FRAMINGS = {  # machine -> (yaw degrees, distance, height above the look point)
+    "lead_guitar": [(-18, 4.6, 1.9), (16, 4.0, 1.5), (36, 5.4, 2.4), (-34, 5.0, 2.1),
+                    (2, 3.5, 1.1), (24, 7.0, 3.0)],
+    "horns": [(-20, 6.0, 1.4), (14, 5.2, 1.0), (-36, 7.0, 2.2)],
+    "radio": [(-25, 8.0, 1.5)],
+}
+FOLLOW = {"lead_guitar": 0.7, "horns": 0.5, "radio": 0.0}  # how far the camera trucks along
+
+
+def lead_timeline(clk, events, t0, t1, hold=2.5, join=1.5):
+    """Which machine has the lead at each frame: phrases of each lead
+    instrument (notes less than `join` s apart), the highest priority one
+    wins; between phrases the last lead keeps the camera. Leads shorter
+    than `hold` s are absorbed by their neighbours."""
+    best = np.full(clk.n, -1)
+    names = [m for _, m, _ in LEADS]
+    for kinds, machine, prio in LEADS:
+        evs = sorted((e for e in events if e["kind"] in kinds), key=lambda e: e["t"])
+        phrases = []
+        for e in evs:
+            if phrases and e["t"] - phrases[-1][1] < join:
+                phrases[-1][1] = max(phrases[-1][1], e["t"] + e["dur"])
+            else:
+                phrases.append([e["t"], e["t"] + e["dur"]])
+        for a, b in phrases:
+            sl = clk.frames(a, b)
+            cur = best[sl]
+            take = (cur < 0) | (np.array([LEADS[c][2] if c >= 0 else -1 for c in cur]) < prio)
+            cur[take] = names.index(machine)
+            best[sl] = cur
+    lo, hi = clk.frames(t0, t1).start, clk.frames(t0, t1).stop
+    lead = best[lo:hi].copy()
+    first = next((v for v in lead if v >= 0), 0)
+    for i in range(len(lead)):                      # hold the last lead through gaps
+        lead[i] = lead[i] if lead[i] >= 0 else (lead[i - 1] if i else first)
+    # runs: absorb short ones
+    runs = []
+    for i, v in enumerate(lead):
+        if runs and runs[-1][2] == v:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1, v])
+    changed = True
+    while changed and len(runs) > 1:
+        changed = False
+        for k, (a, b, v) in enumerate(runs):
+            if (b - a) / FPS < hold:
+                nb = runs[k - 1] if k else runs[k + 1]
+                nb[0], nb[1] = min(nb[0], a), max(nb[1], b)
+                runs.pop(k)
+                merged = []
+                for r in runs:
+                    if merged and merged[-1][2] == r[2]:
+                        merged[-1][1] = r[1]
+                    else:
+                        merged.append(r)
+                runs[:] = merged
+                changed = True
+                break
+    return [(lo + a, lo + b, names[v]) for a, b, v in runs]
+
+
+def world(name, pts):
+    """Machine-local points -> world (machines are scaled about their floor centre)."""
+    for fn, (x, y), sc in LAYOUT:
+        if fn.__name__ == name:
+            o = np.array([x, y, 0.0])
+            return o + sc * (np.asarray(pts, float) - o)
+    return np.asarray(pts, float)
+
+
+def camera(clk, bars, events):
+    """Animusic-style camera: never cuts, always gliding. The intro and
+    outro are scripted wide moves; in between, a director follows the lead
+    instrument: the look point tracks where its sound is (the guitar's slide
+    as it travels the neck, the horn bells that are singing), the camera
+    trucks along with it, and the framing changes every few bars on long
+    leads. All of it is smoothed, so moves ease in and out."""
     cam_data = bpy.data.cameras.new("cam")
     cam_data.lens = 32
     cam_data.dof.use_dof = True
@@ -1032,81 +1210,79 @@ def camera(clk, bars):
     for (k, _), nxt in zip(starts, starts[1:] + [(None, [end])]):
         sec_end[k] = nxt[1][0]
 
-    shots = []  # (time, camera xyz, target xyz)
+    def s(name, frac=0.0):
+        return sec_start[name] + frac * (sec_end[name] - sec_start[name])
+
+    # ---- scripted intro and outro
+    shots = []
 
     def at(t, cam_xyz, tgt_xyz):
         shots.append((t, cam_xyz, tgt_xyz))
 
     def orbit(t, name, yaw, dist, height, look=1.2, dx=0.0, dy=0.0):
-        """Camera `dist` from a machine, `yaw` degrees round from straight on."""
         x, y = CENTRES[name]
         x, y = x + dx, y + dy
         a = math.radians(yaw)
         at(t, (x + dist * math.sin(a), y - dist * math.cos(a), height), (x, y, look))
 
-    def s(name, frac=0.0):
-        return sec_start[name] + frac * (sec_end[name] - sec_start[name])
-
     at(0.0, (0, -30, 15), (0, 7, 1))
-    orbit(s("intro", 0.33), "horns", -25, 9, 4.5, 1.8, dy=3)
+    orbit(s("intro", 0.33), "horns", -25, 9, 4.5, 1.8, dy=3)      # radio and birds behind
     orbit(s("intro", 0.66), "harp", 12, 9.5, 4.0, 3.2)
-    orbit(s("intro", 1.0) - 0.5, "lead_guitar", -18, 6.5, 3.8, 1.25)
-    orbit(s("head", 0.25), "lead_guitar", 15, 5.5, 3.6, 1.3)
-    orbit(s("head", 0.5), "acoustic_kit", 22, 6.5, 3.2, 1.3)
-    orbit(s("head", 0.75), "fretless_bass", -28, 6.0, 2.8, 0.9)
-    at(s("head", 1.0), (0, -14, 7), (1, 5, 1.5))
-    orbit(s("zoo", 0.35), "horns", -18, 6.5, 3.2, 1.8)
-    orbit(s("zoo", 0.7), "electronic_kit", 30, 6.5, 3.2, 1.8)
-    orbit(s("zoo", 1.0), "synth_bass", -40, 7.5, 4.5, 1.6)
-    orbit(s("head2", 0.45), "lead_guitar", -12, 4.4, 3.2, 1.3, dx=0.8)
-    orbit(s("head2", 1.0), "fretless_bass", -20, 5.0, 2.4, 1.0)
-    orbit(s("solo", 0.12), "lead_guitar", -35, 4.6, 3.3, 1.3)
-    orbit(s("solo", 0.3), "lead_guitar", 10, 4.0, 3.0, 1.3, dx=0.8)
-    orbit(s("solo", 0.48), "lead_guitar", 40, 5.2, 3.7, 1.3)
-    at(s("solo", 0.66), (2, -11, 6.5), (2, 3, 1.2))
-    orbit(s("solo", 0.82), "acoustic_kit", -15, 6.0, 3.0, 1.3)
-    orbit(s("solo", 1.0), "lead_guitar", 25, 4.8, 3.4, 1.3)
-    orbit(s("solo7", 0.3), "synth_bass", -45, 7.0, 4.2, 1.6)
-    orbit(s("solo7", 0.6), "electronic_kit", 35, 6.5, 3.0, 1.8)
-    orbit(s("solo7", 1.0), "clank_tubes", -20, 6.5, 3.2, 2.2)
-    orbit(s("break", 0.35), "harp", 0, 7.0, 3.2, 2.8)
-    at(s("break", 0.6), (-0.5, 3.6, 4.8), (0, 7.5, 4.6))  # the birds
-    orbit(s("break", 0.8), "horns", -15, 6.5, 3.2, 1.8)
-    orbit(s("break", 1.0), "radio", -25, 8.5, 4.5, 3.0)
-    orbit(s("build", 0.5), "electronic_kit", 20, 6.0, 2.8, 1.8)
-    at(s("build", 1.0), (0, -15, 7.5), (1, 5, 1.5))
-    for k in range(4):  # guitar and voices trade phrases: swing between them
-        x0, y0 = CENTRES["lead_guitar"]
-        x1, y1 = CENTRES["horns"]
-        tgt = (x0 + 0.5, y0, 1.2) if k % 2 == 0 else (x1, y1, 1.7)
-        pos = (-2.5, -6.0, 3.0) if k % 2 == 0 else (-6.0, -4.0, 3.2)
-        at(s("trade", (k + 1) / 4), pos, tgt)
-    at(s("headout", 0.5), (11, -10, 6), (0, 4, 1.5))
-    at(s("headout", 1.0), (-11, -10, 7), (0, 4, 1.5))
+    orbit(s("intro", 1.0), "lead_guitar", -18, 6.5, 3.8, 1.25)
+    at(s("outro", 0.0), (0, -9, 4.5), (0, 3, 1.5))
     at(s("outro", 0.5), (-4, -18, 9), (0, 6, 2))
     at(end, (0, -32, 18), (0, 7, 2))
-
-    times = np.array([s_[0] for s_ in shots])
-    cams = np.array([s_[1] for s_ in shots], float)
-    tgts = np.array([s_[2] for s_ in shots], float)
+    times = np.array([x[0] for x in shots])
+    order = np.argsort(times)
+    times = times[order]
+    cams = np.array([shots[i][1] for i in order], float)
+    tgts = np.array([shots[i][2] for i in order], float)
 
     def ease(points):
-        """Cubic Hermite through the shots (Catmull-Rom tangents, eased in time)."""
-        out = np.zeros((clk.n, 3))
+        """Cubic Hermite through the shots (Catmull-Rom tangents)."""
         k = np.clip(np.searchsorted(times, clk.t, side="right") - 1, 0, len(times) - 2)
-        u = (clk.t - times[k]) / (times[k + 1] - times[k])
-        u = np.clip(u, 0, 1)[:, None]
+        u = np.clip((clk.t - times[k]) / (times[k + 1] - times[k]), 0, 1)[:, None]
         p0, p1 = points[k], points[k + 1]
-        prev = points[np.maximum(k - 1, 0)]
-        nxt = points[np.minimum(k + 2, len(points) - 1)]
-        m0 = 0.5 * (p1 - prev)
-        m1 = 0.5 * (nxt - p0)
+        m0 = 0.5 * (p1 - points[np.maximum(k - 1, 0)])
+        m1 = 0.5 * (points[np.minimum(k + 2, len(points) - 1)] - p0)
         h00, h10 = 2 * u**3 - 3 * u**2 + 1, u**3 - 2 * u**2 + u
         h01, h11 = -2 * u**3 + 3 * u**2, u**3 - u**2
-        out = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
-        return out
+        return h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
 
     pc, pt = ease(cams), ease(tgts)
+
+    # ---- the director, from the head to the outro
+    t0, t1 = s("head", 0.0), s("outro", 0.0)
+    bar_t = np.array([b["t"] for b in bars])
+    used = {}
+    raw_c, raw_t = pc.copy(), pt.copy()
+    leads = lead_timeline(clk, events, t0, t1)
+    print("leads:", ", ".join(f"{clk.t[a]:.1f} {n}" for a, _, n in leads))
+    for a, b, name in leads:
+        x, y = CENTRES[name]
+        centre = np.array([x, y, 0.0])
+        if name in TRACKS:
+            look = world(name, TRACKS[name][a:b])
+        else:
+            look = np.tile(world(name, (x, y, 1.8)), (b - a, 1))
+        anchor = centre + FOLLOW[name] * (look - centre)
+        anchor[:, 2] = look[:, 2]
+        # new framing every 4 bars (on leads long enough to need it)
+        ta, tb = clk.t[a], clk.t[b - 1]
+        cuts = [ta] + [bt for bt in bar_t[::4] if ta + 6 < bt < tb - 6] + [tb + 1e-3]
+        for c0, c1 in zip(cuts, cuts[1:]):
+            m = (clk.t[a:b] >= c0) & (clk.t[a:b] < c1)
+            k = used.get(name, 0)
+            used[name] = k + 1
+            yaw, dist, h = FRAMINGS[name][k % len(FRAMINGS[name])]
+            drift = (1 if k % 2 else -1) * 8 * (clk.t[a:b][m] - c0) / max(c1 - c0, 1)
+            yr = np.radians(yaw + drift)
+            off = np.stack([dist * np.sin(yr), -dist * np.cos(yr), np.full(m.sum(), h)], 1)
+            raw_c[a:b][m] = anchor[m] + off
+            raw_t[a:b][m] = look[m]
+
+    pc = np.stack([smooth(raw_c[:, i], 0.6) for i in range(3)], 1)
+    pt = np.stack([smooth(raw_t[:, i], 0.3) for i in range(3)], 1)
     for i in range(3):
         animate(cam, "location", pc[:, i], index=i)
         animate(target, "location", pt[:, i], index=i)
@@ -1233,7 +1409,7 @@ def main():
     for fn, origin, scale in LAYOUT:
         scaled(fn, origin, scale, clk, events)
     birds(clk, events, [(-2.0, 7.5, 4.62), (2.2, 7.5, 4.58)])
-    camera(clk, bars)
+    camera(clk, bars, events)
     setup_render(opts, clk)
     check_contacts()
 
