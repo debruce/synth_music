@@ -8,6 +8,7 @@ ride and tom fills, a 7/8 section, and long outside-leaning solos.
 """
 
 import argparse
+import json
 import subprocess
 import time
 from functools import lru_cache
@@ -92,8 +93,9 @@ def swell(chord: str, dur: float):
 def place_swells(mix: Mixer, bar: int):
     b = TL.bars[bar]
     gain = SWELL_GAIN.get(b.section, 0.3)
-    mix.add(swell(b.chord, round(TL.bar_dur(bar) * 0.98, 3)), b.start, gain,
-            hall=0.4, delay=0.15)
+    dur = round(TL.bar_dur(bar) * 0.98, 3)
+    mix.add(swell(b.chord, dur), b.start, gain, hall=0.4, delay=0.15,
+            event={"kind": "swell", "notes": voicing(b.chord, 50), "attack": min(0.6, dur / 3)})
 
 
 def place_choir(mix: Mixer, bar: int):
@@ -103,7 +105,8 @@ def place_choir(mix: Mixer, bar: int):
     for k, m in enumerate(notes[1:]):
         v = sampled_voice("o" if k % 2 else "a", (m + 12,), round(TL.bar_dur(bar), 3),
                           1.0, 12_000, vibrato=0.12)
-        mix.add(dsp.fade_edges(v, 0.15), b.start, 0.11, -0.7 + 0.45 * k, hall=0.5)
+        mix.add(dsp.fade_edges(v, 0.15), b.start, 0.11, -0.7 + 0.45 * k, hall=0.5,
+                event={"kind": "choir", "midi": m + 12})
 
 
 # ---------------------------------------------------------------- drums
@@ -115,25 +118,28 @@ def place_kit(mix: Mixer, bar: int):
     fill = b.i % 4 == 3
     prev = TL.bars[bar - 1] if bar else None
     if b.i == 0 or (prev and prev.i % 4 == 3 and has(bar - 1, "kit")):
-        mix.add(hit("crash", 0), b.start, 0.22, -0.5, hall=0.3)
+        mix.add(hit("crash", 0), b.start, 0.22, -0.5, hall=0.3, event={"kind": "crash"})
     for s in range(0, 16, 2):
         bell = s == 0 and b.i % 2 == 0
         mix.add(hit("bell" if bell else "ride", var()), TL.at(bar, s),
-                0.2 if s % 4 == 0 else 0.13, 0.45, hall=0.12)
+                0.2 if s % 4 == 0 else 0.13, 0.45, hall=0.12,
+                event={"kind": "bell" if bell else "ride"})
     for s in (4, 12):
-        mix.add(hit("hat", var()), TL.at(bar, s), 0.2, 0.3)
+        mix.add(hit("hat", var()), TL.at(bar, s), 0.2, 0.3, event={"kind": "hat", "kit": "kit"})
     for s in ([0, 7, 10] if b.i % 2 == 0 else [0, 3, 10, 14]):
-        mix.add(hit("kick", var()), TL.at(bar, s), 0.55)
+        mix.add(hit("kick", var()), TL.at(bar, s), 0.55, event={"kind": "kick", "kit": "kit"})
     for s in (4, 12):
         if not (fill and s == 12):
-            mix.add(hit("snare", var()), TL.at(bar, s), 0.42, 0.05, hall=0.18, gate=0.12)
+            mix.add(hit("snare", var()), TL.at(bar, s), 0.42, 0.05, hall=0.18, gate=0.12,
+                    event={"kind": "snare", "kit": "kit"})
     for s in (2, 6, 9, 11, 14, 15):
         if r.random() < 0.35 and not (fill and s >= 12):
-            mix.add(hit("snare", var()), TL.at(bar, s), 0.07, 0.05, hall=0.1)
+            mix.add(hit("snare", var()), TL.at(bar, s), 0.07, 0.05, hall=0.1,
+                    event={"kind": "snare", "kit": "kit"})
     if fill:  # sextuplet tom run over the last beat
         for k, m in enumerate((55, 52, 50, 47, 45, 43)):
             mix.add(hit("tom", var(), m), TL.at(bar, 12 + k * 4 / 6), 0.36,
-                    0.6 - 0.24 * k, hall=0.2)
+                    0.6 - 0.24 * k, hall=0.2, event={"kind": "tom", "midi": m})
 
 
 def place_edrums(mix: Mixer, bar: int):
@@ -143,21 +149,26 @@ def place_edrums(mix: Mixer, bar: int):
     density = b.i / 7 if building else 1.0
     kicks = [0, 6, 8] if density > 0.3 else [0, 8]
     for s in kicks:
-        mix.add(hit("kick", var()), TL.at(bar, s), 0.55)
+        mix.add(hit("kick", var()), TL.at(bar, s), 0.55, event={"kind": "kick", "kit": "e"})
     if density > 0.5:
         for s in (4, 11):
-            mix.add(hit("snare", var()), TL.at(bar, s), 0.42, 0.05, hall=0.05, gate=0.5)
+            mix.add(hit("snare", var()), TL.at(bar, s), 0.42, 0.05, hall=0.05, gate=0.5,
+                    event={"kind": "snare", "kit": "e"})
         if b.i % 2:
-            mix.add(hit("clap", var()), TL.at(bar, 11), 0.3, -0.2, hall=0.15)
+            mix.add(hit("clap", var()), TL.at(bar, 11), 0.3, -0.2, hall=0.15,
+                    event={"kind": "clap"})
     for s in range(0, 14, 2):
         mix.add(hit("ohat" if s == 2 else "hat", var()), TL.at(bar, s),
-                0.35 if s == 2 else (0.55 if s % 4 == 0 else 0.4), 0.3)
+                0.35 if s == 2 else (0.55 if s % 4 == 0 else 0.4), 0.3,
+                event={"kind": "ohat" if s == 2 else "hat", "kit": "e"})
     if building and b.i == 6:
         for s in range(0, 14, 2):
-            mix.add(hit("snare", var()), TL.at(bar, s), 0.15 + 0.03 * s, gate=0.5)
+            mix.add(hit("snare", var()), TL.at(bar, s), 0.15 + 0.03 * s, gate=0.5,
+                    event={"kind": "snare", "kit": "e"})
     if building and b.i == 7:
         for s in range(14):
-            mix.add(hit("snare", var()), TL.at(bar, s), 0.25 + 0.025 * s, gate=0.6)
+            mix.add(hit("snare", var()), TL.at(bar, s), 0.25 + 0.025 * s, gate=0.6,
+                    event={"kind": "snare", "kit": "e"})
 
 
 CLANKS = {16: [(3, 79, 1.41), (7, 72, 2.76), (10, 84, 1.41), (13, 67, 3.5)],
@@ -171,7 +182,8 @@ def place_clank(mix: Mixer, bar: int):
         if light and k % 2:
             continue
         mix.add(hit("clank", 0, m, ratio), TL.at(bar, s), 0.22 if light else 0.28,
-                -0.6 if k % 2 else 0.55, hall=0.25, delay=0.15)
+                -0.6 if k % 2 else 0.55, hall=0.25, delay=0.15,
+                event={"kind": "clank", "midi": m})
 
 
 # ----------------------------------------------------------------- bass
@@ -194,7 +206,8 @@ def fretless_bar(mix: Mixer, bar: int, pedal=False):
     else:
         line = [(0, 2.5, r), (2.5, 0.5, r + 7), (3, 0.5, r + 12), (3.5, 0.5, approach)]
     for beat, ln, m in line:
-        mix.add(ins.fretless(m, ln * BEAT * 0.95, Bass.prev), b.start + beat * BEAT, 0.42)
+        mix.add(ins.fretless(m, ln * BEAT * 0.95, Bass.prev), b.start + beat * BEAT, 0.42,
+                event={"kind": "fretless", "midi": m, "note": ln * BEAT * 0.95})
         Bass.prev = m
 
 
@@ -211,7 +224,8 @@ def synthbass_bar(mix: Mixer, bar: int):
     b = TL.bars[bar]
     r = root_midi(b.chord, 31)
     for s, semi, ln, acc in BASS7:
-        mix.add(synth_bass(r + semi, ln, acc), TL.at(bar, s), 0.45)
+        mix.add(synth_bass(r + semi, ln, acc), TL.at(bar, s), 0.45,
+                event={"kind": "synthbass", "midi": r + semi, "accent": acc})
     Bass.prev = r
 
 
@@ -227,7 +241,8 @@ def place_hook(mix: Mixer, bar: int):
     tones = [m + 12 for m in voicing(b.chord, 50)]
     for s, syl, idx, ln in HOOK[b.i % 2]:
         v = sampled_voice(syl, (tones[idx],), round(ln * S16 * 0.9, 3), 1.1)
-        mix.add(v, TL.at(bar, s), 0.45, 0.15, hall=0.2, delay=0.2)
+        mix.add(v, TL.at(bar, s), 0.45, 0.15, hall=0.2, delay=0.2,
+                event={"kind": "voice", "midi": tones[idx], "syl": syl})
 
 
 def place_stutter(mix: Mixer, bar: int):
@@ -237,6 +252,9 @@ def place_stutter(mix: Mixer, bar: int):
     reps = 2 + b.i // 2
     mix.add(ins.stutter(v, S16 * 0.5, reps, S16), TL.at(bar, 0), 0.45, 0.3 if b.i % 2 else -0.3,
             hall=0.25, delay=0.3)
+    for k in range(reps + 1):  # each retrigger, then the whole sample
+        mix.mark(TL.at(bar, k), S16 * (0.5 if k < reps else 1.5), kind="voice",
+                 midi=tones[2], syl="ka-ni", gain=0.45)
     if b.i % 2:
         place_hook(mix, bar)
 
@@ -248,7 +266,8 @@ def scat_line(mix: Mixer, notes):
     """Sampled voices singing an improvised line, one syllable per note."""
     for k, (t, d, m, _) in enumerate(notes):
         v = sampled_voice(SCAT[k % len(SCAT)], (m,), round(max(d, 0.07) * 0.92, 3), 1.1)
-        mix.add(v, t, 0.6, -0.2 + 0.4 * (k % 2), hall=0.25, delay=0.12)
+        mix.add(v, t, 0.6, -0.2 + 0.4 * (k % 2), hall=0.25, delay=0.12,
+                event={"kind": "voice", "midi": m, "syl": SCAT[k % len(SCAT)]})
 
 
 def place_speech(mix: Mixer, section: str, count: int):
@@ -256,16 +275,19 @@ def place_speech(mix: Mixer, section: str, count: int):
     a, b = TL.span(section)
     for _ in range(count):
         mix.add(speech_snippet(), r.uniform(a, b - 1.5), 0.45, r.uniform(-0.8, 0.8),
-                hall=0.3, delay=0.3)
+                hall=0.3, delay=0.3, event={"kind": "speech"})
 
 
 def place_animals(mix: Mixer, section: str, count: int):
     r = dsp.rng()
     a, b = TL.span(section)
     for _ in range(count):
-        mix.add(ins.chirp(int(r.integers(88, 102)), int(r.integers(2, 6))),
-                r.uniform(a, b - 1), 0.12, r.uniform(-0.9, 0.9), hall=0.5, delay=0.2)
-    mix.add(whoop(), r.uniform(a, b - 1), 0.25, r.uniform(-0.6, 0.6), hall=0.5, delay=0.3)
+        m = int(r.integers(88, 102))
+        mix.add(ins.chirp(m, int(r.integers(2, 6))),
+                r.uniform(a, b - 1), 0.12, r.uniform(-0.9, 0.9), hall=0.5, delay=0.2,
+                event={"kind": "chirp", "midi": m})
+    mix.add(whoop(), r.uniform(a, b - 1), 0.25, r.uniform(-0.6, 0.6), hall=0.5, delay=0.3,
+            event={"kind": "whoop"})
 
 
 # ------------------------------------------------------------ lead guitar
@@ -296,6 +318,11 @@ def place_guitar(mix: Mixer, notes, gain=0.5):
     t0 = notes[0][0]
     line = ins.guitar_line([(t - t0, d, m, fl) for t, d, m, fl in notes])
     mix.add(line, t0, gain, -0.08, hall=0.28, delay=0.25)
+    prev_end = -1.0
+    for t, d, m, fl in notes:
+        legato = t - prev_end < 0.03
+        mix.mark(t, d, kind="guitar", midi=m, flags=fl, picked=not legato, gain=gain)
+        prev_end = t + d
 
 
 def solo_notes() -> list[improv.Note]:
@@ -363,7 +390,7 @@ def build() -> np.ndarray:
         if ln >= 2:
             v = sampled_voice("o", (m - 12,), round(ln * BEAT, 3), 1.0, 12_000)
             mix.add(dsp.fade_edges(v, 0.05), TL.at(out) + beat * BEAT, 0.22, 0.4,
-                    hall=0.4, delay=0.2)
+                    hall=0.4, delay=0.2, event={"kind": "voice", "midi": m - 12, "syl": "o"})
     a, _ = TL.span("outro")
     place_guitar(mix, [(a, 4 * TL.bar_dur(TL.section("outro")[0].index), 81, "dip")], 0.4)
 
@@ -373,18 +400,23 @@ def build() -> np.ndarray:
     for section, n in (("intro", 4), ("break", 3), ("outro", 4)):
         place_animals(mix, section, n)
     za, _ = TL.span("zoo")
-    mix.add(laugh(), za + 6 * TL.bar_dur(0) / 2, 0.4, 0.5, hall=0.3, delay=0.35)
+    mix.add(laugh(), za + 6 * TL.bar_dur(0) / 2, 0.4, 0.5, hall=0.3, delay=0.35,
+            event={"kind": "laugh"})
 
     # transitions
     for section in ("head", "solo7", "trade"):
         a, _ = TL.span(section)
-        mix.add(ins.sweep_riser(2 * TL.bar_dur(0)), a - 2 * TL.bar_dur(0), 0.3, hall=0.3)
+        mix.add(ins.sweep_riser(2 * TL.bar_dur(0)), a - 2 * TL.bar_dur(0), 0.3, hall=0.3,
+                event={"kind": "riser"})
     for section in ("head", "zoo", "solo", "trade"):
-        mix.add(ins.boom(), TL.span(section)[0], 0.45, hall=0.3)
+        mix.add(ins.boom(), TL.span(section)[0], 0.45, hall=0.3, event={"kind": "boom"})
 
     final = sampled_voice("ya-o", (74, 69), 0.5, 1.1)
     mix.add(final, TL.end - TL.bar_dur(0), 0.35, 0.0, hall=0.5, delay=0.45)
+    for k, m in enumerate((74, 69)):
+        mix.mark(TL.end - TL.bar_dur(0) + 0.5 * k, 0.5, kind="voice", midi=m, syl="ya-o", gain=0.35)
 
+    build.events = mix.events
     return mix.render(delay_time=3 * S16, hall_rt60=3.5)
 
 
@@ -407,6 +439,11 @@ def main():
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav), "-b:a", "256k", str(mp3)],
                    check=True)
 
+    events = sorted(build.events, key=lambda e: e["t"])
+    bars = [{"t": round(b.start, 4), "steps": b.steps, "section": b.section, "i": b.i,
+             "chord": b.chord} for b in TL.bars]
+    (OUT / f"{NAME}_events.json").write_text(json.dumps(
+        {"bpm": BPM, "duration": len(audio) / SR, "bars": bars, "events": events}))
     rms = 20 * np.log10(np.sqrt(np.mean(audio**2)))
     print(f"rendered {mmss(len(audio) / SR)} in {time.time() - t0:.0f}s, "
           f"RMS {rms:.1f} dBFS -> {wav.name}, {mp3.name}")

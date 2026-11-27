@@ -5,7 +5,7 @@ from numba import njit
 from scipy import signal
 
 from .dsp import (
-    SR, adsr, butter, chorus, decay, fade_edges, midi_hz, noise, pulse, rng,
+    SR, _mod_delay, adsr, butter, chorus, decay, fade_edges, midi_hz, noise, peq, pulse, rng,
     saw, sine, svf, times,
 )
 
@@ -323,53 +323,187 @@ def swell_chord(midis: list[int], dur: float, attack=0.5, release=1.2) -> np.nda
     return chorus(x / (np.max(np.abs(x)) + 1e-9), depth_ms=3.0, rate=0.6, mix=0.5)
 
 
-def guitar_line(notes, drive=10.0, tone=4200.0) -> np.ndarray:
-    """Overdriven legato lead. `notes` are (start, dur, midi, flags) with start
-    relative to the returned buffer; flags may include 'slide' and 'dip'.
-    Notes that follow within 30 ms are hammered/pulled (fast pitch glide, no
-    re-attack); vibrato appears on longer notes."""
-    end = max(s + d for s, d, _, _ in notes) + 0.5
-    n = int(end * SR)
+@njit(cache=True)
+def _waveguide(delay, excite, gain, damp):
+    """Electric string: a delay line with time-varying length (so fretting,
+    slides and vibrato bend a string that keeps ringing), a one-pole loop
+    filter (per-sample damping, for palm mutes) and a soft limiter that lets
+    the loop gain bloom just past 1."""
+    size = 4096
+    buf = np.zeros(size)
+    out = np.empty(len(delay))
+    lp = 0.0
+    w = 0
+    for i in range(len(delay)):
+        r = w - delay[i]
+        if r < 0:
+            r += size
+        j = int(r)
+        f = r - j
+        s = buf[j] + (buf[(j + 1) % size] - buf[j]) * f
+        lp = (1.0 - damp[i]) * s + damp[i] * lp
+        v = gain[i] * np.tanh(lp) + excite[i]
+        buf[w] = v
+        out[i] = v
+        w += 1
+        if w == size:
+            w = 0
+    return out
+
+
+def _sos(order, freq, kind, fs):
+    return signal.butter(order, freq, btype=kind, fs=fs, output="sos")
+
+
+def _electric_string(notes, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """One electric string through a bridge humbucker, before the amp.
+    `notes` are (start, dur, midi, flags); flags may include 'slide', 'dip',
+    'pick' (never hammer on), 'mute' (palm mute) and 'soft'. Notes that follow within
+    30 ms are hammered/pulled (the fretted length changes on a ringing
+    string); others are picked. Returns (signal, gate)."""
+    r = rng()
     pitch = np.full(n, np.nan)
     gate = np.zeros(n)
-    accent = np.zeros(n)
+    bloom = np.zeros(n)
+    mute = np.zeros(n)
+    excite = np.zeros(n)
     prev_m, prev_end = None, -1.0
     for s, d, m, fl in notes:
         i0, i1 = int(s * SR), min(int((s + d) * SR), n)
-        seg = np.full(i1 - i0, float(m))
+        if i1 <= i0:
+            continue
+        seg = np.full(i1 - i0, m + r.normal(0, 0.04))  # imperfect intonation
         tt = np.arange(i1 - i0) / SR
-        legato = prev_m is not None and s - prev_end < 0.03
+        legato = prev_m is not None and s - prev_end < 0.03 and "pick" not in fl
         if legato:
-            g = min(int((0.07 if "slide" in fl else 0.009) * SR), len(seg))
-            seg[:g] = prev_m + (m - prev_m) * (0.5 - 0.5 * np.cos(np.pi * np.arange(g) / g))
+            g = min(int((0.07 if "slide" in fl else 0.003) * SR), len(seg))
+            seg[:g] = prev_m + (seg[0] - prev_m) * (0.5 - 0.5 * np.cos(np.pi * np.arange(g) / g))
+            kind = "slide" if "slide" in fl else ("hammer" if m > prev_m else "pull")
         else:
-            accent[i0:i1] = np.exp(-tt * 30) * 0.4
-        if d > 0.22:
-            seg += 0.32 * np.clip((tt - 0.15) / 0.3, 0, 1) * np.sin(2 * np.pi * 5.6 * tt)
+            kind = "pick"
+        if d > 0.22 and "pick" not in fl:
+            rate, depth = r.uniform(5.0, 6.2), r.uniform(0.2, 0.38)
+            seg += depth * np.clip((tt - 0.15) / 0.3, 0, 1) * np.sin(2 * np.pi * rate * tt)
         if "dip" in fl and d > 0.4:
             w = min(0.35, d / 2)
-            ph = np.clip((tt - (d - w)) / w, 0, 1)
-            seg -= 1.2 * np.sin(np.pi * ph)
+            seg -= 1.2 * np.sin(np.pi * np.clip((tt - (d - w)) / w, 0, 1))
         pitch[i0:i1] = seg
         gate[i0:i1] = 1.0
+        bloom[i0:i1] = np.clip((tt - 0.5) / 0.8, 0, 1)
+        if "mute" in fl:
+            mute[i0:i1] = 1.0
+        # excitation: a pick burst shaped by pick position, or a softer
+        # hammer-on / pull-off impulse
+        period = max(int(SR / midi_hz(m)), 8)
+        amp, cut = {"pick": (r.uniform(0.8, 1.0), 5500), "hammer": (0.3, 2500),
+                    "pull": (0.45, 4000), "slide": (0.05, 1500)}[kind]
+        if "soft" in fl:
+            amp *= 0.55
+        if "mute" in fl:
+            cut = 2200
+        burst = butter(noise(period), cut, "low", 2) * np.hanning(period)
+        k = max(int((r.uniform(0.1, 0.2) if "pick" in fl else 0.15) * period), 1)
+        burst[k:] -= burst[:-k].copy()
+        j = min(i0 + period, n)
+        excite[i0:j] += amp * burst[: j - i0]
         prev_m, prev_end = m, s + d
-    # hold the last pitch through rests so the oscillator never jumps
     idx = np.where(np.isnan(pitch), 0, np.arange(n))
     np.maximum.accumulate(idx, out=idx)
     pitch = pitch[idx]
     pitch[np.isnan(pitch)] = notes[0][2]
     f = midi_hz(pitch)
 
-    amp = _smooth(gate, 6)
-    src = 0.6 * saw(f) + 0.4 * pulse(f * 1.003, 0.42)
-    src = svf(src, 2400, 0.8, "lp") * amp * (1 + accent)
-    up = signal.resample_poly(src, 4, 1)  # oversample the distortion
-    x = signal.resample_poly(np.tanh(drive * up), 1, 4)[:n]
-    x = butter(x, 110, "high", 2)
-    x = x + 0.6 * svf(x, 1700, 1.2, "bp")  # mid hump
-    x = butter(x, tone, "low", 4)
-    x *= _smooth(gate, 25)  # amp/noise gate with a short release
+    # string: rings while fretted (blooming on long notes), muted in rests;
+    # a palm on the bridge darkens and shortens it
+    damp = 0.12 + 0.5 * _smooth(mute, 2)
+    gain = _smooth(np.where(gate > 0, 0.9992 + 0.0015 * bloom - 0.006 * mute, 0.85), 3)
+    y = _waveguide(SR / f - damp / (1 - damp), excite, gain, damp)
+
+    # bridge humbucker: pickup-position comb and resonant inductance rolloff
+    y = y - 0.6 * _mod_delay(y, 0.12 * SR / f)
+    return svf(y, 3800, 1.4, "lp"), gate
+
+
+def amp(y: np.ndarray, gate: np.ndarray, drive=14.0, tone=5200.0, presence=2200.0,
+        mids=6.0) -> np.ndarray:
+    """Mid-boost pedal into a two-stage asymmetric tube-ish amp (4x
+    oversampled) and a 4x12 cabinet, with a noise gate. Normalized."""
+    n = len(y)
+    y = y / (np.percentile(np.abs(y), 99) + 1e-9)
+    y = peq(butter(y, 250, "high", 1), 900, mids, 0.8)
+    fs4 = 4 * SR
+    up = signal.resample_poly(y, 4, 1)
+    up = np.tanh(drive * up + 0.3) - np.tanh(0.3)
+    up = signal.sosfilt(_sos(1, 7000, "low", fs4), up)
+    up = np.tanh(3.0 * up)
+    x = signal.resample_poly(up, 1, 4)[:n]
+
+    x = butter(x, 80, "high", 2)
+    x = peq(x, 110, 4, 1.2)
+    x = peq(x, 500, -3, 0.8)
+    x = peq(x, presence, 5, 1.0)
+    x = peq(x, presence * 1.7, -4, 3.0)
+    x = butter(x, tone, "low", 6)
+    x *= np.maximum(_smooth(gate, 40), 0.02)
     return x / (np.max(np.abs(x)) + 1e-9)
+
+
+def guitar_line(notes, drive=14.0, tone=5200.0, **amp_kw) -> np.ndarray:
+    """Overdriven legato electric guitar; see _electric_string for `notes`
+    (start, dur, midi, flags), with start relative to the returned buffer."""
+    n = int((max(s + d for s, d, _, _ in notes) + 0.6) * SR)
+    return amp(*_electric_string(notes, n), drive=drive, tone=tone, **amp_kw)
+
+
+def guitar_chords(strums, drive=6.0, tone=5000.0, strum_time=0.009, **amp_kw) -> np.ndarray:
+    """Rhythm guitar: `strums` are (start, dur, midis low->high, flags) with
+    flags 'up' (upstroke) and 'mute' (palm mute). Each string is its own
+    waveguide, struck in turn across the strum, and rings until it is struck
+    again or the chord is released; all strings share one amp, so the
+    distortion intermodulates the chord like the real thing."""
+    r = rng()
+    per_string: dict[int, list] = {}
+    for s, d, midis, fl in strums:
+        k_n = len(midis)
+        speed = strum_time * r.uniform(0.8, 1.25) * (0.6 if "mute" in fl else 1.0)
+        for k, m in enumerate(midis):
+            order = (k_n - 1 - k) if "up" in fl else k
+            off = order * speed
+            per_string.setdefault(k, []).append([s + off, d - off, m, set(fl) | {"pick"}])
+    end = max(s + d for s, d, _, _ in strums) + 0.6
+    n = int(end * SR)
+    total, gate = np.zeros(n), np.zeros(n)
+    for k, notes in per_string.items():
+        notes.sort(key=lambda x: x[0])
+        for a, b in zip(notes, notes[1:]):  # ring on until struck again
+            if b[0] - (a[0] + a[1]) < 0.06:
+                a[1] = b[0] - a[0]
+        # upper strings are struck a little softer on downstrokes
+        y, g = _electric_string([tuple(x) for x in notes], n)
+        total += y * (1.0 - 0.04 * k)
+        gate = np.maximum(gate, g)
+    return amp(total, gate, drive=drive, tone=tone, **amp_kw)
+
+
+def twelve_string(midi: float, dur: float, bright=0.6) -> np.ndarray:
+    """Clean 12-string course: the string plus its octave (bass courses) or a
+    slightly detuned unison (treble courses), the pair struck a hair apart."""
+    x = string(midi, dur, sustain=3.0, bright=bright)
+    pair = midi + 12 if midi < 55 else midi + 0.08
+    y = string(pair, dur, sustain=2.2, bright=bright + 0.2)
+    off = int(0.004 * SR)
+    x[off:] += (0.55 if midi < 55 else 0.7) * y[: len(x) - off]
+    return x
+
+
+def rock_bass(midi: float, dur: float, vel=0.9) -> np.ndarray:
+    """Picked electric bass: a plucked string, a touch of drive, mute at release."""
+    x = string(midi, dur + 0.08, sustain=2.5, bright=0.35)
+    x = peq(butter(x, 2200, "low", 2), 80, 3, 1.0)
+    x = np.tanh(2.2 * x / (np.max(np.abs(x)) + 1e-9))
+    hold = int(dur * SR)
+    x[hold:] *= np.exp(-np.arange(len(x) - hold) / SR * 60)
+    return x * vel
 
 
 def fretless(midi: float, dur: float, prev_midi: float | None = None, glide=0.05) -> np.ndarray:
@@ -402,3 +536,132 @@ def crash() -> np.ndarray:
     metal = sum(pulse(np.full(n, f), 0.5) for f in (387, 533, 719, 911, 1237)) / 5
     x = butter(0.4 * metal + noise(n), 3000, "high", 2)
     return x * np.exp(-t * 1.4) * np.minimum(t / 0.002, 1)
+
+
+# ------------------------------------------------------------ environments
+
+def rain(dur: float, density=1.0) -> np.ndarray:
+    """Stereo rain: a hissing bed plus individual drops."""
+    n = int(dur * SR)
+    chans = []
+    for _ in range(2):
+        t = np.arange(n) / SR
+        bed = svf(noise(n), 2500 + 1200 * np.sin(2 * np.pi * 0.07 * t + rng().random() * 6),
+                  0.6, "bp") * 0.25
+        bed += butter(noise(n), 400, "low") * 0.15
+        drops = np.zeros(n)
+        count = int(dur * 120 * density)
+        for i in rng().integers(0, max(n - 400, 1), count):
+            k = int(rng().integers(60, 300))
+            f = rng().uniform(2000, 9000)
+            tt = np.arange(k) / SR
+            drops[i:i + k] += (np.sin(2 * np.pi * f * tt) * np.exp(-tt * rng().uniform(300, 900))
+                               * rng().uniform(0.1, 0.6))
+        chans.append(bed + butter(drops, 1500, "high"))
+    return np.stack(chans, axis=1)
+
+
+def waves(dur: float, period=7.0) -> np.ndarray:
+    """Stereo slow sea swells."""
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    chans = []
+    for ph in (0.0, 1.3):
+        swell = (0.5 - 0.5 * np.cos(2 * np.pi * t / period + ph)) ** 2
+        x = svf(noise(n), 300 + 1500 * swell, 0.7, "lp") * swell
+        chans.append(x)
+    return np.stack(chans, axis=1)
+
+
+# ------------------------------------------------------------- acoustic band
+
+def piano(midi: float, dur: float, vel=0.7) -> np.ndarray:
+    """Additive piano: slightly stretched partials, faster decay for higher
+    partials and notes, two-stage decay, string-pair beating, hammer thump.
+    `dur` is how long the key (or pedal) is held; the damper follows."""
+    f0 = float(midi_hz(midi))
+    ring = min(dur, 6.0)
+    t = times(ring + 0.4)
+    n = len(t)
+    x = np.zeros(n)
+    inharm = 0.00012 * (f0 / 261.6) ** 0.5
+    low = (261.6 / f0) ** 0.6
+    for k in range(1, 28):
+        fk = k * f0 * np.sqrt(1 + inharm * k * k)
+        if fk > 7000:
+            break
+        amp = k ** -1.15 * np.exp(-(k - 1) * (1.05 - vel) * 0.35)
+        d = (0.9 + 0.35 * k) / low
+        env = 0.75 * np.exp(-t * d) + 0.25 * np.exp(-t * d * 0.12)
+        beat = 0.65 + 0.35 * np.cos(2 * np.pi * (0.3 + 0.15 * k) * t)
+        x += amp * env * beat * np.sin(2 * np.pi * fk * t + rng().random() * 6.28)
+    x *= np.minimum(t / 0.002, 1)
+    x += butter(noise(n), 1200, "low") * np.exp(-t * 90) * 0.15 * vel
+    damper = np.where(t < ring, 1.0, np.exp(-(t - ring) * 14))
+    return x * damper * vel / 2.2
+
+
+def acoustic_strum(midis: list[int], dur: float, down=True, vel=0.8) -> np.ndarray:
+    """Steel-string strum: plucked strings offset in time, through a body."""
+    order = midis if down else midis[::-1]
+    n = int((dur + 0.6) * SR)
+    x = np.zeros(n)
+    for k, m in enumerate(order):
+        off = int(k * (0.011 if down else 0.008) * SR)
+        s = string(m, (n - off) / SR + 0.01, sustain=2.5, bright=0.55 + 0.3 * vel)
+        x[off:] += s[: n - off] * (1 - 0.06 * k)
+    x = peq(peq(peq(x, 110, 7, 1.5), 220, 4, 1.4), 2500, 3, 0.8)
+    x = butter(butter(x, 70, "high", 2), 9000, "low", 2)
+    hold = int(dur * SR)
+    x[hold:] *= np.exp(-np.arange(n - hold) / SR * 18)  # next strum / palm mutes it
+    return x * vel / (np.max(np.abs(x)) + 1e-9)
+
+
+def bowed(midi: float, dur: float, prev_midi: float | None = None, vib=0.14,
+          attack=0.18, release=0.35, bright=1.0) -> np.ndarray:
+    """Cello/viola-like bowed string with portamento, delayed vibrato, bow
+    noise and body resonances."""
+    env = adsr(dur, attack, 0.3, 0.85, release)
+    n = len(env)
+    t = np.arange(n) / SR
+    start = prev_midi if prev_midi is not None else midi
+    p = midi + (start - midi) * np.exp(-t / 0.08 * 3)
+    p += vib * np.clip((t - 0.3) / 0.4, 0, 1) * np.sin(2 * np.pi * 5.3 * t)
+    f = midi_hz(p)
+    x = saw(f) + 0.3 * saw(f * 1.002)
+    x = svf(x, np.minimum(f * 9 * bright, 6000), 0.8, "lp")
+    x += 0.08 * svf(noise(n), f * 4, 2.0, "bp")  # bow hair
+    x = peq(peq(peq(x, 240, 6, 1.2), 650, 3, 1.5), 1600, 4, 1.6)
+    x = butter(x, 60, "high", 2)
+    return x * env / 3
+
+
+def string_section(midis: list[int], dur: float, attack=0.6) -> np.ndarray:
+    """Slow ensemble strings (stereo)."""
+    x = sum(bowed(m + d, dur, vib=0.08, attack=attack, release=1.0, bright=0.7)
+            for m in midis for d in (-0.06, 0.06))
+    return chorus(x / len(midis), depth_ms=4.0, rate=0.35, mix=0.5)
+
+
+def organ(midis: list[int], dur: float) -> np.ndarray:
+    """Drawbar organ with a slow rotary-speaker shimmer (stereo)."""
+    env = adsr(dur, 0.03, 0.1, 1.0, 0.12)
+    n = len(env)
+    t = np.arange(n) / SR
+    x = np.zeros(n)
+    for m in midis:
+        f = float(midi_hz(m))
+        for ratio, a in ((0.5, 0.7), (1, 1.0), (1.5, 0.5), (2, 0.55), (3, 0.25), (4, 0.2)):
+            x += a * np.sin(2 * np.pi * f * ratio * t + rng().random() * 6)
+    x *= env * (1 + 0.12 * np.sin(2 * np.pi * 0.8 * t)) / (len(midis) * 3)
+    return chorus(x, depth_ms=1.5, rate=0.8, mix=0.5)
+
+
+def brush(accent=1.0) -> np.ndarray:
+    """Brushed snare: a swish plus a soft slap."""
+    t = times(0.4)
+    swish = svf(noise(len(t)), 3500, 0.7, "bp") * np.minimum(t / 0.012, 1) * np.exp(-t * 9)
+    slap = np.zeros(len(t))
+    s = snare(200)[: len(t)]
+    slap[: len(s)] = s * 0.35 * accent
+    return 0.6 * swish * (0.6 + 0.4 * accent) + slap

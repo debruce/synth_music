@@ -160,6 +160,16 @@ def svf(x: np.ndarray, cutoff, q=0.707, mode="lp") -> np.ndarray:
     return _svf(np.ascontiguousarray(x, float), as_array(cutoff, n), as_array(q, n), _MODES[mode])
 
 
+def peq(x: np.ndarray, freq: float, gain_db: float, q=1.0) -> np.ndarray:
+    """Peaking EQ (RBJ cookbook biquad)."""
+    a_ = 10 ** (gain_db / 40)
+    w0 = 2 * np.pi * freq / SR
+    alpha = np.sin(w0) / (2 * q)
+    b = [1 + alpha * a_, -2 * np.cos(w0), 1 - alpha * a_]
+    a = [1 + alpha / a_, -2 * np.cos(w0), 1 - alpha / a_]
+    return signal.lfilter(b, a, x)
+
+
 def butter(x: np.ndarray, freq, kind="low", order=2) -> np.ndarray:
     sos = signal.butter(order, freq, btype=kind, fs=SR, output="sos")
     return signal.sosfilt(sos, x, axis=0)
@@ -251,6 +261,26 @@ def convolve_stereo(x: np.ndarray, ir: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
+@njit(cache=True)
+def _envelope(x, att, rel):
+    out = np.empty_like(x)
+    e = 0.0
+    for i in range(len(x)):
+        v = abs(x[i])
+        e = att * e + (1 - att) * v if v > e else rel * e + (1 - rel) * v
+        out[i] = e
+    return out
+
+
+def compress(x: np.ndarray, threshold_db=-18.0, ratio=3.0, attack=0.005, release=0.12) -> np.ndarray:
+    """Feed-forward peak compressor (mono)."""
+    env = _envelope(np.ascontiguousarray(x, float), np.exp(-1 / (attack * SR)),
+                    np.exp(-1 / (release * SR)))
+    thr = 10 ** (threshold_db / 20)
+    gain = np.where(env > thr, (np.maximum(env, 1e-9) / thr) ** (1 / ratio - 1), 1.0)
+    return x * gain
+
+
 def soft_clip(x: np.ndarray, drive=1.0) -> np.ndarray:
     return np.tanh(x * drive) / np.tanh(drive)
 
@@ -276,8 +306,14 @@ class Mixer:
         n = int(seconds * SR)
         self.dry = np.zeros((n, 2), np.float32)
         self.sends = {k: np.zeros((n, 2), np.float32) for k in ("hall", "gate", "delay")}
+        self.events: list[dict] = []
 
-    def add(self, x, t: float, gain=1.0, pan_pos=0.0, hall=0.0, gate=0.0, delay=0.0):
+    def add(self, x, t: float, gain=1.0, pan_pos=0.0, hall=0.0, gate=0.0, delay=0.0,
+            event: dict | None = None):
+        """Mix `x` in at time `t`. `event` (e.g. {"kind": "snare"}) logs what
+        was played, for animation; its time, length, gain and pan are filled in."""
+        if event is not None:
+            self.mark(t, len(x) / SR, gain=gain, pan=pan_pos, **event)
         if x.ndim == 1:
             x = pan(x, pan_pos)
         i = int(t * SR)
@@ -291,6 +327,10 @@ class Mixer:
         for name, amt in (("hall", hall), ("gate", gate), ("delay", delay)):
             if amt:
                 self.sends[name][i:j] += x * amt
+
+    def mark(self, t: float, dur: float, **data):
+        """Log an event without adding audio (e.g. one note of a rendered line)."""
+        self.events.append({"t": round(float(t), 4), "dur": round(float(dur), 4), **data})
 
     def render(self, delay_time: float, hall_rt60=3.0) -> np.ndarray:
         out = self.dry.copy()
